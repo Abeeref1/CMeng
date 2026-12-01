@@ -104,9 +104,13 @@ export class OpenAiAskModel implements AskModel, StructuredModel {
     const scope={projectId:result.scope.projectId,projectVersion:result.scope.projectVersion,dataDate:result.scope.dataDate};
     const base={question:result.plan.objective,scope,evidenceHash:evidence.coverage.evidenceHash,language:result.presentation.language,audience:result.presentation.audience,
       coverage:{...evidence.coverage,entries:undefined,populations:evidence.coverage.entries.map(c=>({id:c.id,source:c.sourcePopulation,applicable:c.applicablePopulation,direct:c.directlyRepresented,aggregated:c.aggregated,omitted:c.supportingOmitted,mandatory:c.mandatoryPopulation,state:c.state}))},unresolved:result.unresolved,retrievalCatalogue:{tables:evidence.tables,documents:result.referenceFiles.map(f=>({id:f.id,filename:f.filename,state:f.state,reading:f.reading})),maxRecords:this.limits.retrievalRecords},items:[] as EvidenceItem[]};
-    const fits=(input:any,schema:unknown=narrativeSchema,prompt=instructions)=>estimateTokens({instructions:prompt,input:{...input,requiredEvidenceIds:(input?.items??[]).filter((i:EvidenceItem)=>i.mandatory).map((i:EvidenceItem)=>i.id)},schema})+this.limits.safetyTokens+this.limits.outputTokens<=this.limits.contextTokens;
+    const fits=(input:any,schema:unknown=narrativeSchema,prompt=instructions,reserve=0)=>estimateTokens({instructions:prompt,input:{...input,requiredEvidenceIds:(input?.items??[]).filter((i:EvidenceItem)=>i.mandatory).map((i:EvidenceItem)=>i.id)},schema})+this.limits.safetyTokens+this.limits.outputTokens+reserve<=this.limits.contextTokens;
+    // The same test generate() applies to a request as it will be sent.
+    const sendable=(input:any)=>estimateTokens({instructions,input,schema:narrativeSchema})+this.limits.safetyTokens+this.limits.outputTokens<=this.limits.contextTokens;
+    // Each section keeps room for its one correction turn.
+    const sectionFits=(input:any)=>fits(input,narrativeSchema,instructions,Math.min(CORRECTION_RESERVE_TOKENS,Math.floor(this.limits.contextTokens/8)));
     const batches:EvidenceItem[][]=[];let batch:EvidenceItem[]=[];
-    for(const item of evidence.items){if(!fits({...base,items:[...batch,item]})){if(!batch.length)throw new Error('MODEL_MANDATORY_ITEM_CONTEXT_LIMIT');batches.push(batch);batch=[];if(!fits({...base,items:[item]}))throw new Error('MODEL_MANDATORY_ITEM_CONTEXT_LIMIT');}batch.push(item);}if(batch.length)batches.push(batch);
+    for(const item of evidence.items){if(!sectionFits({...base,items:[...batch,item]})){if(!batch.length)throw new Error('MODEL_MANDATORY_ITEM_CONTEXT_LIMIT');batches.push(batch);batch=[];if(!sectionFits({...base,items:[item]}))throw new Error('MODEL_MANDATORY_ITEM_CONTEXT_LIMIT');}batch.push(item);}if(batch.length)batches.push(batch);
     if(batches.length>this.limits.maxCalls)throw new Error('MODEL_MATERIAL_COVERAGE_LIMIT');
     const blocks:NarrativeBlock[]=[],summaries:EvidenceItem[]=[],blockEvidence:string[][]=[],sectionEvidence:Set<string>[]=[];
     try{
@@ -119,8 +123,14 @@ export class OpenAiAskModel implements AskModel, StructuredModel {
           if(telemetry.retrievalRounds>=this.limits.retrievalRounds)throw new Error('MODEL_RETRIEVAL_LIMIT');telemetry.retrievalRounds++;
           for(const [i,request]of (output.retrieval as EvidenceRequest[]).entries()){
             const available=this.limits.retrievalRecords-telemetry.retrievedRecords;if(available<=0)throw new Error('MODEL_RETRIEVAL_LIMIT');
-            const retrieved=retrieveEvidence(result,references,request,available);telemetry.retrievedRecords+=retrieved.rows.length;
-            current.push({id:'retrieved:'+telemetry.retrievalRounds+':'+i,kind:request.kind==='passages'?'passage':'row',authorityId:'retrieved',mandatory:true,traceIds:'traceId'in retrieved?[retrieved.traceId]:[],data:retrieved});
+            const retrieved=retrieveEvidence(result,references,request,available);
+            const added:EvidenceItem={id:'retrieved:'+telemetry.retrievalRounds+':'+i,kind:request.kind==='passages'?'passage':'row',authorityId:'retrieved',mandatory:true,traceIds:'traceId'in retrieved?[retrieved.traceId]:[],data:retrieved};
+            // Retrieved records are kept only as far as the next request still fits.
+            const next=()=>sectionFits({...base,section:index+1,sections:batches.length,items:[...current,added]});
+            while(Array.isArray(retrieved.rows)&&retrieved.rows.length&&!next())(retrieved.rows as unknown[]).pop();
+            if(Array.isArray(retrieved.rows)&&!retrieved.rows.length&&!next())continue;
+            telemetry.retrievedRecords+=Array.isArray(retrieved.rows)?retrieved.rows.length:0;
+            current.push(added);
           }
         }
         let checked:CheckedNarrative;
@@ -135,10 +145,15 @@ export class OpenAiAskModel implements AskModel, StructuredModel {
           const dropped:DroppedSentence[]=(error as any).dropped??[];
           const listed:unknown[]=Array.isArray(output?.coveredEvidenceIds)?output.coveredEvidenceIds:[];
           const required=current.filter(i=>i.mandatory).map(i=>i.id);
-          output=await this.generate('cmeng_project_section',narrativeSchema,instructions,{...base,section:index+1,sections:batches.length,items:current,requiredEvidenceIds:required,
-            coverageCorrection:{missingEvidenceIds:required.filter(id=>!listed.includes(id)),unknownEvidenceIds:listed.filter(id=>typeof id!=='string'||!current.some(i=>i.id===id)),
-              rejected:(error as Error).message,droppedSentences:dropped.map(d=>({code:d.code,sentence:d.sentence})),
-              instruction:'Your previous answer was rejected ('+(error as Error).message+'). Return the complete answer again: coveredEvidenceIds must list every requiredEvidenceIds entry and only supplied IDs, each missing item must be addressed in a block, every block must cite supplied evidenceIds, and unresolvedAcknowledged must be true with the unresolved qualifications stated in the text. Every figure, name or reference in the text must come from a metric or entity placeholder or appear exactly in the cited evidence. No retrieval.'}},telemetry);
+          // The correction is kept inside the context: the dropped sentences it repeats
+          // are shortened, then the latest ones left off, before anything else changes.
+          const correctionSentences=dropped.map(d=>({code:d.code,sentence:d.sentence.length>400?d.sentence.slice(0,400)+'…':d.sentence}));
+          const correctionInput=()=>({...base,section:index+1,sections:batches.length,items:current,requiredEvidenceIds:required,
+            coverageCorrection:{missingEvidenceIds:required.filter(id=>!listed.includes(id)),unknownEvidenceIds:listed.filter(id=>typeof id!=='string'||!current.some(i=>i.id===id)).slice(0,50),
+              rejected:(error as Error).message,droppedSentences:correctionSentences,droppedSentenceTotal:dropped.length,
+              instruction:'Your previous answer was rejected ('+(error as Error).message+'). Return the complete answer again: coveredEvidenceIds must list every requiredEvidenceIds entry and only supplied IDs, each missing item must be addressed in a block, every block must cite supplied evidenceIds and only the traceIds those evidence items carry, and unresolvedAcknowledged must be true with the unresolved qualifications stated in the text. Every figure, name or reference in the text must come from a metric or entity placeholder or appear exactly in the cited evidence. No retrieval.'}});
+          while(correctionSentences.length&&!sendable(correctionInput()))correctionSentences.pop();
+          output=await this.generate('cmeng_project_section',narrativeSchema,instructions,correctionInput(),telemetry);
           validateScope(output,result,evidence.coverage.evidenceHash);
           if(!Array.isArray(output.retrieval)||output.retrieval.length)throw new Error('MODEL_RETRIEVAL_INVALID');
           checked=checkNarrative(output,result,current,evidence.coverage.evidenceHash);
@@ -193,7 +208,16 @@ export const SENTENCE_LEVEL_CODES=['MODEL_UNGROUNDED_FACT','MODEL_ENTITY_INVALID
 export interface DroppedSentence {code:string;blockIndex:number;sentence:string}
 export interface CheckedNarrative {blocks:NarrativeBlock[];evidenceIds:string[][];dropped:DroppedSentence[]}
 class SentenceFailure extends Error {}
-const RECOVERABLE_CODES=new Set<string>(['MODEL_MATERIAL_COVERAGE_INVALID','MODEL_QUALIFICATION_INVALID','MODEL_COMMENTARY_INVALID','MODEL_EVIDENCE_INVALID',...SENTENCE_LEVEL_CODES]);
+/** A block whose references are not this project's evidence (an unknown or mistyped
+ * reference, evidence it was not given, a citation its evidence does not hold, or a
+ * missing claim type) is left out whole; the other blocks stand. Live (1 Dec): one
+ * mistyped reference threw away a whole grounded answer. */
+export const BLOCK_LEVEL_CODES=['MODEL_CITATION_INVALID','MODEL_EVIDENCE_INVALID','MODEL_EVIDENCE_CITATION_MISMATCH','MODEL_CLAIM_INVALID'] as const;
+const RECOVERABLE_CODES=new Set<string>(['MODEL_MATERIAL_COVERAGE_INVALID','MODEL_QUALIFICATION_INVALID','MODEL_COMMENTARY_INVALID',...BLOCK_LEVEL_CODES,...SENTENCE_LEVEL_CODES]);
+/** Room kept in every evidence section for its one correction turn (missing IDs, the
+ * rejection and the dropped sentences). Live (1 Dec): a section sized to the full
+ * context left no room, so the correction was never sent and the answer was lost. */
+export const CORRECTION_RESERVE_TOKENS=4000;
 const DIGIT=/[0-9٠-٩۰-۹]/;
 const escapeRegex=(value:string)=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 const normalizeText=(value:string)=>value.normalize('NFKC').replace(/\s+/g,' ').trim().toLowerCase();
@@ -225,6 +249,16 @@ function checkProse(prose:string,evidence:string){
   for(const match of prose.matchAll(named)){const name=match[1]??match[2]??'';if(!grounded(name,evidence))throw new SentenceFailure('MODEL_ENTITY_INVALID');}
 }
 const sentencesOf=(text:string)=>text.split(/(?<=[.!?؟])\s+/).map(s=>s.trim()).filter(Boolean);
+/** The first reason a block is not tied to this project's evidence, or null. */
+function blockStructureFailure(b:any,traces:Map<string,{projectId:string}>,allowed:Map<string,EvidenceItem>,result:AnalysisResult):string|null{
+  if(!b||typeof b!=='object'||typeof b.heading!=='string'||b.heading.length>200||typeof b.text!=='string'||b.text.length>6000||!Array.isArray(b.traceIds)||b.traceIds.some((id:unknown)=>typeof id!=='string'||!traces.has(id)||traces.get(id)!.projectId!==result.scope.projectId))return 'MODEL_CITATION_INVALID';
+  if(!Array.isArray(b.evidenceIds)||!b.evidenceIds.length||b.evidenceIds.some((id:unknown)=>typeof id!=='string'||!allowed.has(id))||!Array.isArray(b.entityIds)||b.entityIds.some((id:unknown)=>typeof id!=='string'||!allowed.has(id)))return 'MODEL_EVIDENCE_INVALID';
+  const supportedTraces=new Set(b.evidenceIds.flatMap((id:string)=>allowed.get(id)!.traceIds));if(b.traceIds.some((id:string)=>!supportedTraces.has(id)))return 'MODEL_EVIDENCE_CITATION_MISMATCH';
+  if(!['observation','hypothesis','recommendation'].includes(b.claimType)||!['selected_evidence','complete_population'].includes(b.claimScope))return 'MODEL_CLAIM_INVALID';
+  if(b.claimScope==='complete_population'&&(!result.coverage?.sourceComplete||result.coverage.entries.some(c=>c.supportingOmitted)))return 'MODEL_POPULATION_CLAIM_INVALID';
+  return null;
+}
+const blockSentences=(b:any)=>[...(typeof b?.heading==='string'&&b.heading?[b.heading.slice(0,200)]:[]),...(typeof b?.text==='string'?sentencesOf(b.text.slice(0,6000)):[])];
 export function checkNarrative(output:any,result:AnalysisResult,items:EvidenceItem[],evidenceHash:string):CheckedNarrative{
   validateScope(output,result,evidenceHash);
   const allowed=new Map(items.map(i=>[i.id,i])),required=items.filter(i=>i.mandatory).map(i=>i.id);
@@ -235,12 +269,10 @@ export function checkNarrative(output:any,result:AnalysisResult,items:EvidenceIt
   const blankets=!result.coverage?.sourceComplete||result.sections.some(s=>s.findings.some(f=>f.severity!=='information'));
   const dropped:DroppedSentence[]=[],blocks:NarrativeBlock[]=[],evidenceIds:string[][]=[];
   for(const [blockIndex,b] of (output.blocks as any[]).entries()){
-    // Structural checks stay hard: they say the block is not tied to this project's evidence.
-    if(typeof b.heading!=='string'||b.heading.length>200||typeof b.text!=='string'||b.text.length>6000||!Array.isArray(b.traceIds)||b.traceIds.some((id:unknown)=>typeof id!=='string'||!traces.has(id)||traces.get(id)!.projectId!==result.scope.projectId))throw new Error('MODEL_CITATION_INVALID');
-    if(!Array.isArray(b.evidenceIds)||!b.evidenceIds.length||b.evidenceIds.some((id:string)=>!allowed.has(id))||!Array.isArray(b.entityIds)||b.entityIds.some((id:string)=>!allowed.has(id)))throw new Error('MODEL_EVIDENCE_INVALID');
-    const supportedTraces=new Set(b.evidenceIds.flatMap((id:string)=>allowed.get(id)!.traceIds));if(b.traceIds.some((id:string)=>!supportedTraces.has(id)))throw new Error('MODEL_EVIDENCE_CITATION_MISMATCH');
-    if(!['observation','hypothesis','recommendation'].includes(b.claimType)||!['selected_evidence','complete_population'].includes(b.claimScope))throw new Error('MODEL_CLAIM_INVALID');
-    if(b.claimScope==='complete_population'&&(!result.coverage?.sourceComplete||result.coverage.entries.some(c=>c.supportingOmitted)))throw new Error('MODEL_POPULATION_CLAIM_INVALID');
+    // A block not tied to this project's evidence is left out whole (never shown);
+    // its sentences are counted and named in the one correction turn.
+    const blockFailure=blockStructureFailure(b,traces,allowed,result);
+    if(blockFailure){dropped.push(...blockSentences(b).map(sentence=>({code:blockFailure,blockIndex,sentence})));continue;}
     const cited=[...new Set<string>([...b.evidenceIds,...b.entityIds])],evidence=evidenceText(cited.map(id=>allowed.get(id)!));
     const entity=(id:string,key:string)=>{const item=allowed.get(id);if(!item||!b.entityIds.includes(id))throw new SentenceFailure('MODEL_ENTITY_INVALID');const data=item.data as any,value=data?.row?.[key]??data?.[key];if(typeof value!=='string'||value.length>1000)throw new SentenceFailure('MODEL_ENTITY_INVALID');return value;};
     const strip=(text:string)=>text.replace(/\{\{metric:([^}]+)\}\}/g,(_:string,id:string)=>{const fact=facts.get(id);if(!fact||!b.traceIds.includes(fact.traceId))throw new SentenceFailure('MODEL_FACT_INVALID');return '';}).replace(/\{\{entity:([^}]+):([^}:]+)\}\}/g,(_:string,id:string,key:string)=>{entity(id,key);return '';});
@@ -266,8 +298,9 @@ export function checkNarrative(output:any,result:AnalysisResult,items:EvidenceIt
 function recordDropped(result:AnalysisResult,checked:CheckedNarrative){
   if(!checked.dropped.length)return;
   for(const d of checked.dropped)result.telemetry?.validationFailures.push('SENTENCE_DROPPED:'+d.code);
-  const n=checked.dropped.length;
-  result.unresolved.push('CMeng left out '+n+' AI '+(n===1?'sentence':'sentences')+' that stated a figure, name or conclusion the cited evidence does not support.');
+  const blockLevel=new Set<string>(BLOCK_LEVEL_CODES),cited=checked.dropped.filter(d=>blockLevel.has(d.code)).length,n=checked.dropped.length-cited;
+  if(n)result.unresolved.push('CMeng left out '+n+' AI '+(n===1?'sentence':'sentences')+' that stated a figure, name or conclusion the cited evidence does not support.');
+  if(cited)result.unresolved.push('CMeng left out '+cited+' AI '+(cited===1?'sentence':'sentences')+' cited to a reference that is not in this project\'s evidence.');
 }
 export function validateNarrative(output:any,result:AnalysisResult,items:EvidenceItem[],evidenceHash:string):NarrativeBlock[]{
   const checked=checkNarrative(output,result,items,evidenceHash);recordDropped(result,checked);return checked.blocks;

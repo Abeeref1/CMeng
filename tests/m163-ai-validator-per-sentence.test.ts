@@ -4,7 +4,7 @@ import type {AnalysisResult,AnalysisTable,AskSession,Finding} from '../packages/
 import {resolveIntent} from '../packages/project-ask/src/intent';
 import {columnsFor} from '../packages/project-ask/src/primitives';
 import type {EvidenceItem} from '../packages/project-ask/src/evidence';
-import {OpenAiAskModel,configuredModelLimits} from '../packages/project-ask/src/provider';
+import {OpenAiAskModel,configuredModelLimits,estimateTokens} from '../packages/project-ask/src/provider';
 
 // M16.3 invariant. The AI validator judges each sentence, not the whole answer.
 // A sentence with a figure, name or conclusion the cited evidence does not support
@@ -34,7 +34,7 @@ function answer(input:any,blocks:Block[]){
 }
 function provider(transform:(input:any,stage:string,call:number)=>any){
   const requests:any[]=[];
-  const request:typeof fetch=async(_url,init)=>{const body=JSON.parse(String(init?.body)),input=JSON.parse(body.input);requests.push({stage:body.text.format.name,input});
+  const request:typeof fetch=async(_url,init)=>{const body=JSON.parse(String(init?.body)),input=JSON.parse(body.input);requests.push({stage:body.text.format.name,input,body});
     return new Response(JSON.stringify({status:'completed',usage:{input_tokens:10,output_tokens:5},output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(transform(input,body.text.format.name,requests.length))}]}]}));};
   return {requests,request};
 }
@@ -96,14 +96,50 @@ test('M16.3: block structure and evidence IDs get the same single correction tur
   }
 });
 
-test('M16.3: structural checks stay hard: wrong scope or an alien trace rejects the whole answer',async()=>{
+test('M16.3: a wrong scope rejects the whole answer; a block citing an unknown reference is left out, the rest stands',async()=>{
   const scope=analysis(held());
   const wrong=provider(input=>({...answer(input,[{heading:'Position',text:'The Level 2 slab pour is held.'}]),projectId:'PROJECT-B'}));
   await assert.rejects(()=>model(wrong.request).explain(scope,[]),/MODEL_SCOPE_INVALID/);
   assert.equal(scope.coverage!.representedToModel,false);
+  // Live 1 Dec: one block with a mistyped reference threw away the whole grounded answer.
+  const mixed=analysis(held());
+  const m=provider(input=>{const o=answer(input,[{heading:'Position',text:'The Level 2 slab pour is held.'},{heading:'Notice',text:'Clause 20.1 requires notice before the hold is relied on.'}]);o.blocks[1].traceIds=['alien-trace'];return o;});
+  const kept=await model(m.request).explain(mixed,[]);
+  assert.equal(m.requests.length,1,'no correction turn: a grounded block remains');
+  assert.deepEqual(kept.map(b=>b.heading),['Position'],'only the block with the unknown reference is left out');
+  assert.ok(mixed.unresolved.some(u=>/left out 2 AI sentences cited to a reference that is not in this project/.test(u)),'the drop is stated');
+  assert.equal(mixed.telemetry!.validationFailures.filter(c=>c==='SENTENCE_DROPPED:MODEL_CITATION_INVALID').length,2);
+  // Nothing else to show: one correction turn, then the corrected answer is used.
+  const fixed=analysis(held());
+  const f=provider((input,_stage,call)=>{const o=answer(input,[{heading:'Position',text:'The Level 2 slab pour is held.'}]);if(call===1)o.blocks[0].traceIds=['alien-trace'];return o;});
+  const corrected=await model(f.request).explain(fixed,[]);
+  assert.equal(f.requests.length,2);assert.equal(f.requests[1].input.coverageCorrection.rejected,'MODEL_CITATION_INVALID');
+  assert.equal(corrected[0]!.text,'The Level 2 slab pour is held.');
+  // Still unknown after the correction: rejected, never shown.
   const trace=analysis(held());
   const alien=provider(input=>{const o=answer(input,[{heading:'Position',text:'The Level 2 slab pour is held.'}]);o.blocks[0].traceIds=['alien-trace'];return o;});
   await assert.rejects(()=>model(alien.request).explain(trace,[]),/MODEL_CITATION_INVALID/);
+  assert.equal(alien.requests.length,2,'exactly one correction turn');
+});
+
+test('Live 1 Dec: a section that fills the context still sends its one correction turn, inside the limit',async()=>{
+  // Many findings, so the first section is sized to the context. The first answer
+  // misses one item and states unsupported figures; the correction must still go out.
+  const findings=Array.from({length:60},(_,i)=>finding('finding-'+i,'Hold '+i+' on the Level 2 slab pour','The Level 2 slab pour hold '+i+' needs Clause 20.1 notice. '+'Detail of the hold and its effect on the slab sequence. '.repeat(6)));
+  const result=analysis(findings);
+  const limits={...configuredModelLimits({}),contextTokens:12000,critic:false,maxCalls:24,totalInputTokens:1000000};
+  const mock=provider((input,_stage,call)=>{
+    // Only the first section's first answer is wrong; every other answer is grounded.
+    const wrong=call===1;
+    const o=answer(input,[{heading:'Position',text:wrong?'The delay is 45 days. '+'CPI is 1.23. '.repeat(120):'The Level 2 slab pour is held.'}]);
+    if(wrong)o.coveredEvidenceIds=o.coveredEvidenceIds.slice(1);
+    return o;});
+  const blocks=await new OpenAiAskModel('fake','fake',mock.request,limits).explain(result,[]);
+  assert.ok(blocks.length>=1,'the answer is kept');
+  assert.ok(mock.requests[1].input.coverageCorrection,'the correction turn was sent');
+  assert.ok(mock.requests[0].input.items.length>1&&mock.requests.length>2,'the evidence filled more than one section');
+  assert.ok(!result.telemetry!.providerFailures.includes('MODEL_CONTEXT_LIMIT'));
+  for(const r of mock.requests)assert.ok(estimateTokens({instructions:r.body.instructions,input:r.input,schema:r.body.text.format.schema})+limits.safetyTokens+limits.outputTokens<=limits.contextTokens,'every request fits');
 });
 
 test('M16.3: a critic concern removes only the blocks citing the evidence it names; an unplaceable rejection still rejects',async()=>{
