@@ -12,9 +12,11 @@ jobs:
     steps:
       - name: Check the public link
         run: |
-          set -u
           base=http://srv2245709.hstgr.cloud:8080
-          echo "health: $(curl -s -o /tmp/h -w '%{http_code}' --max-time 20 $base/health)"; head -c 300 /tmp/h; echo
-          echo "home: $(curl -s -o /tmp/p -w '%{http_code}' --max-time 20 $base/)"; head -c 300 /tmp/p; echo
-          echo "portfolio: $(curl -s -o /tmp/a -w '%{http_code}' --max-time 20 $base/api/portfolio)"; head -c 300 /tmp/a; echo
-          echo "by address: $(curl -s -o /dev/null -w '%{http_code}' --max-time 20 http://200.97.179.196:8080/health)"
+          for url in $base/health $base/ http://200.97.179.196:8080/health http://srv2245709.hstgr.cloud/ ; do
+            code=$(curl -s -o /tmp/body -w '%{http_code} %{time_total}s' --max-time 20 "$url" || true)
+            echo "$url -> $code"; head -c 200 /tmp/body 2>/dev/null; echo
+          done
+          curl -sv --max-time 10 http://200.97.179.196:8080/health 2>&1 | grep -E "Connected|refused|timed out|Failed" || true
+          nc -zv -w 8 200.97.179.196 8080 2>&1 || true
+          nc -zv -w 8 200.97.179.196 22 2>&1 || true
