@@ -1,0 +1,20 @@
+name: CMeng Hostinger link check
+# Checks the CMeng link on the Hostinger server from outside: health answers,
+# and nothing of the application opens without the password.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/cmeng-hostinger-link-check.yml
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the public link
+        run: |
+          set -u
+          base=http://srv2245709.hstgr.cloud:8080
+          echo "health: $(curl -s -o /tmp/h -w '%{http_code}' --max-time 20 $base/health)"; head -c 300 /tmp/h; echo
+          echo "home: $(curl -s -o /tmp/p -w '%{http_code}' --max-time 20 $base/)"; head -c 300 /tmp/p; echo
+          echo "portfolio: $(curl -s -o /tmp/a -w '%{http_code}' --max-time 20 $base/api/portfolio)"; head -c 300 /tmp/a; echo
+          echo "by address: $(curl -s -o /dev/null -w '%{http_code}' --max-time 20 http://200.97.179.196:8080/health)"
