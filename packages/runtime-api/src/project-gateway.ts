@@ -3,6 +3,7 @@ import {configuredProviderState} from '../../project-ask/src/provider';
 import {retainedAuditSessionKey} from './audit-session-key';
 import {ApplicationAccess,applicationPolicyFromEnvironment,type ApplicationAccessPolicy,type ApplicationPrincipal} from './application-access';
 import {configuredUploadLimit} from './request-body';
+import {sharedPasswordDecision,sharedPasswordExempt} from './shared-password';
 import {createServer,request,type IncomingMessage,type ServerResponse} from 'node:http';
 import {Worker} from 'node:worker_threads';
 import {join} from 'node:path';
@@ -485,6 +486,12 @@ export async function createProjectGateway(root:string,options:{maxWorkers?:numb
     delete req.headers['x-cmeng-verified-actor'];delete req.headers['x-cmeng-verified-actor-signature'];delete req.headers['x-cmeng-retained-calculation-only'];
     const url=new URL(req.url??'/','http://localhost');
     if(url.pathname.startsWith('/internal/')){send(res,404,{error:'not_found'});return;}
+    // One shared password for the whole application, when set (no accounts or roles).
+    if(!sharedPasswordExempt(url.pathname)){
+      const access=sharedPasswordDecision(req);
+      if(access==='not_set'){send(res,503,{error:'access_password_not_set',message:'CMeng is closed until its password is set (CMENG_ACCESS_PASSWORD).'});return;}
+      if(access==='required'){res.writeHead(401,{'www-authenticate':'Basic realm="CMeng", charset="UTF-8"','content-type':'text/plain; charset=utf-8','cache-control':'no-store'});res.end('CMeng password required.');return;}
+    }
     if(url.pathname.startsWith('/external-ai')||url.pathname.startsWith('/.well-known/oauth-')||url.pathname==='/settings/ask-ai'){await externalController().handle(req,res);return;}
     if(/^Bearer\s+cmeng_(ext|refresh)_/i.test(String(req.headers.authorization??''))){send(res,403,{error:'external_route_required',message:'External AI credentials may only call the external read-only gateway.'});return;}
     // T11: while a new calculation release prepares the projects saved by the

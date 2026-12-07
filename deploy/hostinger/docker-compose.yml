@@ -1,0 +1,58 @@
+# CMeng on the Hostinger VPS, beside ReplitPMO and separate from it.
+# Created through Hostinger's Docker Manager (project "cmeng"); its environment
+# holds CMENG_COMMIT (the exact commit to run) and the two values only the owner
+# sets: CMENG_ACCESS_PASSWORD and CMENG_ASK_AI_API_KEY.
+# The container fetches that commit from GitHub, builds it once and starts it.
+# Data and the build live in host folders, so replacing this project never
+# removes uploaded projects.
+name: cmeng
+
+services:
+  cmeng:
+    image: node:22-bookworm
+    restart: unless-stopped
+    # The server is shared with ReplitPMO: a 25,630-activity project peaked at
+    # 1.9 GB here, so CMeng gets 2.5 GB and one project calculation at a time.
+    mem_limit: 2560m
+    ports:
+      - "8080:8080"
+    environment:
+      CMENG_COMMIT: ${CMENG_COMMIT:?CMENG_COMMIT is required}
+      CMENG_RELEASE_COMMIT_SHA: ${CMENG_COMMIT}
+      CMENG_DATA_DIR: /data
+      PORT: "8080"
+      HOST: 0.0.0.0
+      CMENG_PROJECT_WORKERS: "1"
+      CMENG_STANDBY_WORKERS: "1"
+      # Closed until the owner sets the password.
+      CMENG_REQUIRE_ACCESS_PASSWORD: "1"
+      CMENG_ACCESS_PASSWORD: ${CMENG_ACCESS_PASSWORD:-}
+      CMENG_ASK_AI_API_KEY: ${CMENG_ASK_AI_API_KEY:-}
+      CMENG_ASK_AI_MODEL: gpt-4.1-mini
+      CMENG_AI_USAGE_DIR: /data/ai-usage
+      CMENG_AI_MONTHLY_USD: "20"
+      CMENG_AI_FOR_ALL_VISITORS: "1"
+      CMENG_AI_PROBE_ON_START: "0"
+    volumes:
+      - /opt/cmeng/data:/data
+      - /opt/cmeng/app:/app
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -e
+        SHA="$$CMENG_COMMIT"
+        if [ ! -f "/app/built-$$SHA" ]; then
+          echo "CMeng: fetching and building $$SHA"
+          rm -rf /app/src /app/built-*
+          git init -q /app/src
+          cd /app/src
+          git remote add origin https://github.com/Abeeref1/CMeng.git
+          git fetch -q --depth 1 origin "$$SHA"
+          git checkout -q FETCH_HEAD
+          npm ci --include=dev --no-audit --no-fund
+          npm run build
+          touch "/app/built-$$SHA"
+        fi
+        cd /app/src
+        echo "CMeng: starting $$SHA"
+        exec node dist/packages/runtime-api/src/project-gateway.js
